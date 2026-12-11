@@ -260,6 +260,21 @@ struct PortfolioOptions {
     int lookback_days = 1;           // buy-signal window, calendar days
     int min_buy_signals = 1;         // signals in window required to qualify
     bool verbose = false;            // print each executed trade
+    bool fractional_shares = false;  // sleeve mode: size a position as
+                                     // total_value / portfolio_size with
+                                     // no whole-share floor, so a book's
+                                     // result does not depend on its cash
+                                     // level (a live fractional-share
+                                     // account behaves this way)
+    bool next_trading_day = false;   // sleeve mode: execute buy/sell
+                                     // signals at the close of the next
+                                     // day the ticker actually trades,
+                                     // instead of the Rust next-calendar-
+                                     // day rule under which a Friday
+                                     // order dies (no Saturday price) —
+                                     // for event strategies that print
+                                     // one sell row, that left positions
+                                     // open for years, clogging slots
 };
 
 // Reads every *_decisions.csv in a folder (the main backtester's

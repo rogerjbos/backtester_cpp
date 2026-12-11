@@ -66,6 +66,7 @@ add_executable(backtester
   strategies/bots.cpp
   strategies/mfpr.cpp
   strategies/demark.cpp
+  strategies/intraday.cpp
   strategies/other.cpp
   strategies/proprietary.cpp
   strategies/private.cpp

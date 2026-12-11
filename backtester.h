@@ -196,6 +196,32 @@ struct Performance {
     std::vector<Decision> decisions;
 };
 
+// ---------------------------------------------------------------------------
+//  EngineConfig — intraday v1 (2026-12-07). Global engine settings set by
+//  main.cpp from the --freq / --eod-flat / --slippage-bp flags. The
+//  defaults reproduce the daily engine exactly, so any run that does not
+//  pass the new flags is byte-identical to the pre-intraday build:
+//    bars_per_year — annualisation factor in compute_metrics (Sharpe /
+//      Sortino use sqrt(bars_per_year), Calmar mean * bars_per_year).
+//      252 daily; 252 * 78 = 19656 for 5-minute bars; 252 * 7 = 1764
+//      for clock-hour bars (7 per session).
+//    eod_flat — when true, backtest_performance force-closes any open
+//      long/short at the CLOSE of each trading day's last bar, so no
+//      position is held overnight. (The one place the engine prices at
+//      a close rather than an open — a forced 16:00 exit is a close.)
+//    slippage_bp — per-side slippage in basis points of the trade price,
+//      deducted from every closed trade's P&L in backtest_performance:
+//      cost = slippage_bp / 10000 * (entry_price + exit_price). The
+//      universe engine has no commission concept (price-point P&L), so
+//      slippage lives here rather than in the portfolio --commission.
+// ---------------------------------------------------------------------------
+struct EngineConfig {
+    double bars_per_year = 252.0;
+    bool eod_flat = false;
+    double slippage_bp = 0.0;
+};
+extern EngineConfig ENGINE;
+
 // The engine (backtester.cpp).
 Metrics compute_metrics(const std::vector<double>& total_result, int buys, int sells);
 Performance backtest_performance(const Frame& df, const BuySell& side);
@@ -335,8 +361,13 @@ void write_testing_csv(const std::string& path, const std::vector<TestingRow>& r
 // column is a verdict: "good" when the strategy's mean expectancy is
 // positive AND its mean expectancy t-stat is at least min_tstat
 // (default 2.0, settable with --min-tstat), otherwise "bad". A count of
-// good strategies is printed under the table.
-void print_testing_summary(const std::vector<TestingRow>& rows, double min_tstat = 2.0);
+// good strategies is printed under the table. At most max_rows rows
+// print (default 100, --top N; 0 = all) — rows arrive sorted
+// best -> good -> bad, and every best/good row prints even past the
+// cap, so only bad rows are ever omitted. Print-only: the testing
+// CSV always carries every row.
+void print_testing_summary(const std::vector<TestingRow>& rows, double min_tstat = 2.0,
+                           std::size_t max_rows = 100);
 
 // Aggregates the decisions in the precomputed per-frame results into
 // score rows, mirroring score(). A strategy with no testing row for the

@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -694,7 +695,11 @@ std::vector<PfSignal> events_only(const std::vector<PfSignal>& signals) {
 //  orders whose next calendar day has no price simply die; the ranking
 //  only ever contains tickers with at least one priority-strategy buy
 //  signal, however many other strategies fired; only dates carrying
-//  signals are visited at all.
+//  signals are visited at all. The one deliberate departure is
+//  opts.next_trading_day (sleeve mode, 2026-12-10): buy/sell signals
+//  execute at the close of the next day the ticker trades instead,
+//  because the calendar-day rule left Friday sell signals unexecuted
+//  and positions open for years in sleeve books.
 //
 //  Vote mode (opts.vote_threshold >= 1, added 2026-11-18) replaces the
 //  priority-strategy gate with ensemble voting over the listed
@@ -732,12 +737,26 @@ PortfolioAccounting run_portfolio_backtest(
         by_day[d] = day_prices;
         for (const auto& [ticker, close] : day_prices) by_ticker[ticker][d] = close;
     }
-    const auto price_on = [&by_ticker](const std::string& ticker, int day)
-        -> const double* {
+    // Execution price for a signal dated `date`: the next calendar
+    // day's close (the Rust rule; the order dies when that day has
+    // no price), or — opts.next_trading_day, sleeve mode — the
+    // close of the next day the ticker actually trades, so a
+    // Friday signal executes Monday instead of dying. Returns
+    // {execution day, price}, or nothing when no such price exists
+    // (e.g. the ticker never trades again).
+    const auto exec_price = [&by_ticker, &opts](const std::string& ticker,
+                                                int date)
+        -> std::optional<std::pair<int, double>> {
         const auto it = by_ticker.find(ticker);
-        if (it == by_ticker.end()) return nullptr;
-        const auto jt = it->second.find(day);
-        return jt == it->second.end() ? nullptr : &jt->second;
+        if (it == by_ticker.end()) return std::nullopt;
+        if (!opts.next_trading_day) {
+            const auto jt = it->second.find(date + 1);
+            if (jt == it->second.end()) return std::nullopt;
+            return std::make_pair(date + 1, jt->second);
+        }
+        const auto jt = it->second.upper_bound(date);
+        if (jt == it->second.end()) return std::nullopt;
+        return std::make_pair(jt->first, jt->second);
     };
 
     // Group signals by date, applying the start-date filter.
@@ -885,25 +904,27 @@ PortfolioAccounting run_portfolio_backtest(
             for (const auto& [ticker, voters] : sell_votes) {
                 if (static_cast<int>(voters.size()) < exit_votes_needed)
                     continue;
-                if (const double* px = price_on(ticker, date + 1)) {
-                    if (portfolio.execute_sell(date + 1, ticker, *px,
+                if (const auto ex = exec_price(ticker, date)) {
+                    if (portfolio.execute_sell(ex->first, ticker, ex->second,
                                                opts.commission) &&
                         opts.verbose)
                         std::printf("SELL-SIGNAL %s on %s: @ $%.2f (%zu votes)\n",
                                     ticker.c_str(),
-                                    days_to_date(date + 1).c_str(), *px,
-                                    voters.size());
+                                    days_to_date(ex->first).c_str(),
+                                    ex->second, voters.size());
                 }
             }
         } else {
             for (const PfSignal& s : day_signals) {
                 if (s.action != "sell" || !portfolio.has_position(s.ticker)) continue;
-                if (const double* px = price_on(s.ticker, date + 1)) {
-                    if (portfolio.execute_sell(date + 1, s.ticker, *px,
+                if (const auto ex = exec_price(s.ticker, date)) {
+                    if (portfolio.execute_sell(ex->first, s.ticker, ex->second,
                                                opts.commission) &&
                         opts.verbose)
-                        std::printf("SELL-SIGNAL %s on %s: @ $%.2f\n", s.ticker.c_str(),
-                                    days_to_date(date + 1).c_str(), *px);
+                        std::printf("SELL-SIGNAL %s on %s: @ $%.2f\n",
+                                    s.ticker.c_str(),
+                                    days_to_date(ex->first).c_str(),
+                                    ex->second);
                 }
             }
         }
@@ -1023,18 +1044,22 @@ PortfolioAccounting run_portfolio_backtest(
             const std::size_t fill = std::min(slots, ranked.size());
             for (std::size_t i = 0; i < fill; ++i) {
                 const std::string& ticker = ranked[i].first;
-                const double* px = price_on(ticker, date + 1);
-                if (!px) continue;
+                const auto ex = exec_price(ticker, date);
+                if (!ex) continue;
                 const double position_value =
                     portfolio.get_total_value() / opts.portfolio_size;
-                const double shares = std::floor(position_value / *px);
+                const double shares =
+                    opts.fractional_shares ? position_value / ex->second
+                                           : std::floor(position_value /
+                                                        ex->second);
                 if (shares <= 0.0) continue;
-                if (portfolio.execute_buy(date + 1, ticker, shares, *px,
-                                          opts.commission) &&
+                if (portfolio.execute_buy(ex->first, ticker, shares,
+                                          ex->second, opts.commission) &&
                     opts.verbose)
                     std::printf("BUY %s on %s: %.0f shares @ $%.2f\n",
-                                ticker.c_str(), days_to_date(date + 1).c_str(),
-                                shares, *px);
+                                ticker.c_str(),
+                                days_to_date(ex->first).c_str(), shares,
+                                ex->second);
             }
         }
 

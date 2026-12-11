@@ -104,19 +104,21 @@
 //  --decisions-dir <dir> overrides the folder. Either way the layout
 //  is the one the portfolio mode reads.
 //
-//  Per-ticker output prints each strategy's metrics table; the
-//  decisions lists (every signal date) print only with --verbose —
-//  on a universe run they otherwise bury the tables. The demo always
-//  shows them.
+//  Per-ticker output (each strategy's metrics table and decisions
+//  lists) prints only with --verbose — on a universe run it is
+//  frames x strategies tables and buries the summary. The demo
+//  always shows it.
 // ============================================================================
 
 #include "backtester.h"
 #include "clickhouse_load.h"
 #include "portfolio.h"
+#include "strategies/cross_section.h"
 #include "strategies/registry.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -170,6 +172,12 @@ std::string today_stamp() {
 
 int main(int argc, char** argv) {
     std::string ch_universe, ch_host = "ace", testing_file, testing_out;
+    // Intraday v1 (2026-12-07): --freq daily|5min|60min, --eod-flat,
+    // --slippage-bp. 60min resamples usd_5min to clock-hour bars at
+    // load time (see load_frames_intraday).
+    std::string freq = "daily";
+    bool eod_flat = false, insert_scores_flag = false;
+    double slippage_bp = 0.0;
     std::string only_csv;       // --only: strategy subset for this run
     std::string gate_name;      // --gate: buys must coincide with this strategy's buys
     // Portfolio mode (the Rust portfolio_backtest binary's options).
@@ -184,6 +192,8 @@ int main(int argc, char** argv) {
     int vote_exit_threshold = 0;  // --vote-exit N: exit votes (0 = same as --vote)
     bool vote_events = false;  // --vote-events: count fresh signal events only
     bool vote_net = false;     // --vote-net: qualify on buy votes minus sell votes
+    bool sleeves = false;      // --sleeves: one book per strategy, own signals only
+    int sleeve_size = 250;     // --sleeve-size N: max positions per sleeve
     int stale_exit_days = 5;  // --stale-exit-days N: exit after N unchanged closes (0 = off)
     double stop_loss = 0.10, commission = 0.50, rebalance_threshold = 0.10;
     double initial_cash = 10000.0;
@@ -194,7 +204,8 @@ int main(int argc, char** argv) {
     bool no_spike_guard = false;   // --no-spike-guard: keep one-day price prints
     unsigned threads = 0;       // 0 = all cores
     double min_tstat = 2.0;     // verdict bar for the summary table
-    bool verbose = false;       // --verbose: print per-strategy decisions
+    std::size_t top_rows = 100; // --top N: summary rows printed (0 = all)
+    bool verbose = false;       // --verbose: per-ticker strategy tables
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--write-demo") write_demo = true;
@@ -204,11 +215,18 @@ int main(int argc, char** argv) {
         else if (arg == "--insert-all-dates") insert_all_dates = true;
         else if (arg == "--no-data-quality") no_data_quality = true;
         else if (arg == "--no-spike-guard") no_spike_guard = true;
-        else if (arg == "--insert-scores") { /* legacy no-op: the mode decides */ }
+        else if (arg == "--insert-scores") { insert_scores_flag = true; /* legacy no-op in daily mode: the mode decides */ }
+        else if (arg == "--freq" && i + 1 < argc) freq = argv[++i];
+        else if (arg == "--eod-flat") eod_flat = true;
+        else if (arg == "--slippage-bp" && i + 1 < argc)
+            slippage_bp = std::strtod(argv[++i], nullptr);
         else if (arg == "--threads" && i + 1 < argc)
             threads = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--min-tstat" && i + 1 < argc)
             min_tstat = std::strtod(argv[++i], nullptr);
+        else if (arg == "--top" && i + 1 < argc)
+            top_rows = static_cast<std::size_t>(
+                std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--write-testing") write_testing = true;
         else if (arg == "--no-write-testing") write_testing = false;
         else if (arg == "--only" && i + 1 < argc) only_csv = argv[++i];
@@ -239,6 +257,9 @@ int main(int argc, char** argv) {
             vote_exit_threshold = std::atoi(argv[++i]);
         else if (arg == "--vote-events") vote_events = true;
         else if (arg == "--vote-net") vote_net = true;
+        else if (arg == "--sleeves") sleeves = true;
+        else if (arg == "--sleeve-size" && i + 1 < argc)
+            sleeve_size = std::atoi(argv[++i]);
         else if (arg == "--stop-loss" && i + 1 < argc)
             stop_loss = std::strtod(argv[++i], nullptr);
         else if (arg == "--stale-exit-days" && i + 1 < argc)
@@ -264,6 +285,86 @@ int main(int argc, char** argv) {
     // testing runs never insert.
     const bool inserting = production && !no_insert;
 
+    // Intraday v1 validation and engine setup. --freq 5min and 60min
+    // are testing-only with an explicit ticker list: no production
+    // runs, no score inserts, no portfolio mode, no --ch-universe
+    // batches. 60min is the 5min path with the loader resampling to
+    // clock-hour bars; everything below is shared via freq_intraday.
+    const bool freq_5min = freq == "5min";
+    const bool freq_60min = freq == "60min";
+    const bool freq_intraday = freq_5min || freq_60min;
+    if (freq != "daily" && !freq_intraday) {
+        std::fprintf(stderr, "error: --freq must be daily, 5min or 60min (got '%s')\n", freq.c_str());
+        return 1;
+    }
+    // --tickers ALL (2026-12-07): intraday-only shortcut for "every
+    // symbol in equity.usd_5min". split_list uppercases its tokens (the
+    // existing ticker convention), so the parsed token is "ALL". ALL on
+    // its own is resolved against ClickHouse in the 5min validation
+    // below, before any loading; ALL mixed with other tickers, or ALL
+    // in daily mode, is an error — daily loads whole universes already
+    // and has no single symbol table to expand ALL against.
+    const std::vector<std::string> ticker_tokens =
+        tickers_csv.empty() ? std::vector<std::string>()
+                            : split_list(tickers_csv, true);
+    const bool tickers_has_all =
+        std::find(ticker_tokens.begin(), ticker_tokens.end(), "ALL") !=
+        ticker_tokens.end();
+    std::vector<std::string> intraday_tickers;  // resolved intraday list
+    if (!freq_intraday && tickers_has_all) {
+        std::fprintf(stderr, "error: --tickers ALL is only supported with --freq 5min\n");
+        return 1;
+    }
+    if (freq_intraday) {
+        if (production || insert_scores_flag) {
+            std::fprintf(stderr, "error: --freq %s is testing-only — no --production / --insert-scores\n",
+                         freq.c_str());
+            return 1;
+        }
+        if (portfolio_mode) {
+            std::fprintf(stderr, "error: --freq %s does not support --portfolio\n",
+                         freq.c_str());
+            return 1;
+        }
+        if (!ch_universe.empty()) {
+            std::fprintf(stderr, "error: --freq %s takes an explicit --tickers list, not --ch-universe\n",
+                         freq.c_str());
+            return 1;
+        }
+        if (tickers_csv.empty()) {
+            std::fprintf(stderr, "error: --freq %s needs --tickers <A,B,...>\n",
+                         freq.c_str());
+            return 1;
+        }
+        if (tickers_has_all && ticker_tokens.size() != 1) {
+            std::fprintf(stderr, "error: --tickers ALL must be used on its own, not mixed with other tickers\n");
+            return 1;
+        }
+        if (tickers_has_all) {
+            // Resolve ALL before loading: every symbol in equity.usd_5min.
+            try {
+                intraday_tickers = intraday_all_tickers(ch_host);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "ClickHouse error: %s\n", e.what());
+                return 1;
+            }
+            if (intraday_tickers.empty()) {
+                std::fprintf(stderr, "error: --tickers ALL resolved to zero symbols (equity.usd_5min is empty?)\n");
+                return 1;
+            }
+            std::printf("--tickers ALL -> %zu symbols:", intraday_tickers.size());
+            for (const std::string& t : intraday_tickers)
+                std::printf(" %s", t.c_str());
+            std::printf("\n");
+        } else {
+            intraday_tickers = ticker_tokens;
+        }
+        ENGINE.bars_per_year = freq_60min ? 252.0 * 7.0     // 7 clock-hour bars per session
+                                          : 252.0 * 78.0;   // 78 five-minute bars per session
+    }
+    ENGINE.eod_flat = eod_flat;
+    ENGINE.slippage_bp = slippage_bp;
+
     if (portfolio_mode && !gate_name.empty()) {
         std::fprintf(stderr, "error: --gate applies to universe backtest "
                              "runs, not portfolio mode\n");
@@ -279,10 +380,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "--portfolio needs --ch-universe <name>\n");
             return 1;
         }
-        if (priority_strategy.empty() && vote_threshold <= 0) {
+        if (sleeves && (!priority_strategy.empty() || vote_threshold > 0)) {
+            std::fprintf(stderr,
+                         "--sleeves runs every strategy in the folder as "
+                         "its own book; it cannot be combined with "
+                         "--priority-strategy or --vote\n");
+            return 1;
+        }
+        if (!sleeves && priority_strategy.empty() && vote_threshold <= 0) {
             std::fprintf(stderr,
                          "--portfolio needs --priority-strategy <name> "
-                         "(or --vote <n> for ensemble voting)\n");
+                         "(or --vote <n> for ensemble voting, or "
+                         "--sleeves)\n");
             return 1;
         }
         if (vote_exit_threshold > 0 && vote_threshold <= 0) {
@@ -353,6 +462,185 @@ int main(int argc, char** argv) {
             const auto prices = load_close_prices(ticker_vec, crypto, ch_host,
                                                   !no_spike_guard);
             std::printf("loaded close prices for %zu date(s)\n", prices.size());
+
+            if (sleeves) {
+                // Sleeve mode (2026-12-01): one independent book per
+                // strategy, driven only by that strategy's own signals -
+                // the construction the testing summary measures (each
+                // strategy's own buy->sell pairing over equal-weight
+                // slots). No stop-loss and no stale-price exit: the
+                // testing engine has neither, so a faithful book adds no
+                // exits of its own. Fractional shares make a sleeve's
+                // result independent of its cash level. Cash is split
+                // equally across the strategies found in the folder.
+                // Orders execute at the next trading day's close
+                // (2026-12-10), not the Rust next-calendar-day rule
+                // that killed Friday signals and left sleeve
+                // positions open for years.
+                std::set<std::string> names;
+                for (const PfSignal& s : signals) names.insert(s.strategy);
+                std::printf("sleeve mode: %zu strategies, $%.2f each, up "
+                            "to %d positions per sleeve\n",
+                            names.size(), initial_cash / names.size(),
+                            sleeve_size);
+                std::vector<PortfolioAccounting> books;
+                for (const std::string& name : names) {
+                    std::vector<PfSignal> mine;
+                    for (const PfSignal& s : signals)
+                        if (s.strategy == name) mine.push_back(s);
+                    PortfolioOptions sopts;
+                    sopts.initial_cash = initial_cash / names.size();
+                    sopts.portfolio_size = sleeve_size;
+                    sopts.priority_strategy = name;
+                    sopts.stop_loss_pct = 0.0;
+                    sopts.stale_exit_days = 0;
+                    sopts.commission = commission;
+                    sopts.start_date = start_date;
+                    sopts.lookback_days = lookback_days;
+                    sopts.min_buy_signals = min_buy_signals;
+                    sopts.fractional_shares = true;
+                    sopts.next_trading_day = true;
+                    sopts.verbose = verbose;
+                    books.push_back(
+                        run_portfolio_backtest(sopts, mine, prices));
+                    std::printf("\n=== Sleeve: %s ===\n", name.c_str());
+                    print_pf_performance_summary(
+                        books.back().calculate_performance_summary());
+                    if (accounting_reports) {
+                        const std::string dir = prefix + "_" + name;
+                        books.back().save_all_reports(dir);
+                        std::printf("Accounting reports saved in %s/\n",
+                                    dir.c_str());
+                    }
+                }
+                // Combined book: each sleeve's daily total value carried
+                // forward over the union of snapshot dates (a sleeve is
+                // worth its cash allocation before its first snapshot).
+                // The summary statistics mirror PortfolioAccounting's
+                // own formulas; the trade statistics pool every sleeve's
+                // realized P&L.
+                std::set<int> date_set;
+                for (const PortfolioAccounting& b : books)
+                    for (const PfSnapshot& s : b.daily_snapshots)
+                        date_set.insert(s.date);
+                const std::vector<int> dates(date_set.begin(), date_set.end());
+                std::vector<double> combined(dates.size(), 0.0);
+                for (const PortfolioAccounting& b : books) {
+                    std::size_t k = 0;
+                    double v = b.initial_cash;
+                    for (std::size_t i = 0; i < dates.size(); ++i) {
+                        while (k < b.daily_snapshots.size() &&
+                               b.daily_snapshots[k].date <= dates[i]) {
+                            v = b.daily_snapshots[k].total_value;
+                            ++k;
+                        }
+                        combined[i] += v;
+                    }
+                }
+                PfPerformanceSummary sum;
+                sum.initial_value = initial_cash;
+                for (const PortfolioAccounting& b : books)
+                    sum.final_value += b.get_total_value();
+                sum.total_return_pct =
+                    (sum.final_value / initial_cash - 1.0) * 100.0;
+                if (dates.size() >= 2 && combined.front() > 0.0) {
+                    const double years =
+                        static_cast<double>(dates.back() - dates.front()) /
+                        365.25;
+                    if (years > 0.0)
+                        sum.cagr =
+                            (std::pow(combined.back() / combined.front(),
+                                      1.0 / years) -
+                             1.0) *
+                            100.0;
+                }
+                {
+                    double peak = initial_cash, max_dd = 0.0;
+                    for (double v : combined) {
+                        peak = std::max(peak, v);
+                        max_dd = std::max(max_dd, (peak - v) / peak * 100.0);
+                    }
+                    sum.max_drawdown_pct = max_dd;
+                }
+                if (combined.size() > 1) {
+                    std::vector<double> rets;
+                    for (std::size_t i = 1; i < combined.size(); ++i)
+                        rets.push_back(
+                            (combined[i] / combined[i - 1] - 1.0) * 100.0);
+                    double mean = 0.0;
+                    for (double r : rets) mean += r;
+                    mean /= static_cast<double>(rets.size());
+                    double var = 0.0;
+                    for (double r : rets) var += (r - mean) * (r - mean);
+                    var /= static_cast<double>(rets.size());
+                    const double sd = std::sqrt(var);
+                    sum.sharpe_ratio =
+                        sd > 0.0 ? (mean / sd) * std::sqrt(252.0) : 0.0;
+                }
+                std::vector<double> win_pcts, loss_pcts;
+                double expectancy_sum = 0.0;
+                long long days_sum = 0;
+                bool first_trade = true;
+                for (const PortfolioAccounting& b : books) {
+                    for (const PfRealizedPnl& p : b.realized_pnl) {
+                        ++sum.total_trades;
+                        sum.total_realized_pnl += p.net_pnl;
+                        expectancy_sum += p.pnl_pct;
+                        days_sum += p.holding_days;
+                        if (first_trade ||
+                            p.holding_days < sum.min_holding_days)
+                            sum.min_holding_days = p.holding_days;
+                        first_trade = false;
+                        sum.max_holding_days =
+                            std::max(sum.max_holding_days, p.holding_days);
+                        if (p.net_pnl > 0.0) {
+                            ++sum.winning_trades;
+                            win_pcts.push_back(p.pnl_pct);
+                        } else if (p.net_pnl < 0.0) {
+                            ++sum.losing_trades;
+                            loss_pcts.push_back(p.pnl_pct);
+                        }
+                    }
+                    for (const auto& [ticker, pos] : b.positions)
+                        sum.total_unrealized_pnl += pos.unrealized_pnl;
+                    for (const PfTransaction& t : b.transactions)
+                        sum.total_commissions += t.commission;
+                }
+                const auto mean_of = [](const std::vector<double>& v) {
+                    double s = 0.0;
+                    for (double x : v) s += x;
+                    return v.empty() ? 0.0
+                                     : s / static_cast<double>(v.size());
+                };
+                sum.win_rate_pct =
+                    sum.total_trades > 0
+                        ? static_cast<double>(sum.winning_trades) /
+                              static_cast<double>(sum.total_trades) * 100.0
+                        : 0.0;
+                sum.avg_win_pct = mean_of(win_pcts);
+                sum.avg_loss_pct = mean_of(loss_pcts);
+                if (!loss_pcts.empty() && sum.avg_loss_pct != 0.0)
+                    sum.profit_factor =
+                        std::fabs(sum.avg_win_pct *
+                                  static_cast<double>(win_pcts.size())) /
+                        std::fabs(sum.avg_loss_pct *
+                                  static_cast<double>(loss_pcts.size()));
+                else if (!win_pcts.empty())
+                    sum.profit_factor = HUGE_VAL;
+                sum.avg_holding_days =
+                    sum.total_trades > 0
+                        ? static_cast<double>(days_sum) /
+                              static_cast<double>(sum.total_trades)
+                        : 0.0;
+                std::printf("\n=== Combined sleeves ===\n");
+                print_pf_performance_summary(sum);
+                if (sum.total_trades > 0)
+                    std::printf("Combined per-trade expectancy: %.4f%% "
+                                "(compare the testing summary)\n",
+                                expectancy_sum /
+                                    static_cast<double>(sum.total_trades));
+                return 0;
+            }
 
             PortfolioOptions opts;
             opts.initial_cash = initial_cash;
@@ -429,12 +717,71 @@ int main(int argc, char** argv) {
         write_demo_csv("demo_prices.csv");
         return 0;
     }
-    if (!ch_universe.empty()) {
+    if (!ch_universe.empty() || freq_intraday) {
         std::printf("mode: %s\n", production ? "production" : "testing");
+        if (freq_5min)
+            std::printf("freq: 5min (intraday v1, testing-only), bars_per_year=%.0f, "
+                        "eod_flat=%s, slippage_bp=%.2f\n",
+                        ENGINE.bars_per_year, eod_flat ? "on" : "off", slippage_bp);
+        if (freq_60min)
+            std::printf("freq: 60min (intraday v1, testing-only), bars_per_year=%.0f, "
+                        "eod_flat=%s, slippage_bp=%.2f\n",
+                        ENGINE.bars_per_year, eod_flat ? "on" : "off", slippage_bp);
         // Resolve the strategy selection before loading: an unknown
         // --only name exits here, not after a multi-minute load.
-        const std::vector<Strategy> selected =
+        std::vector<Strategy> selected =
             select_strategies(production, only_csv);
+        if (freq_60min) {
+            // The intraday.cpp strategies are 5-minute designs:
+            // opening_range_breakout_30 reads its range off the first
+            // 6 bars (30 minutes at 5min; 6 hours at 60min), and the
+            // VWAP band and EMA spans are tuned to 5-minute bars. The
+            // published-support strategies added 2026-12-08 are likewise
+            // defined on 5-minute bar indices. A 60min full-registry run
+            // excludes them with a notice; naming one in --only or
+            // --gate is an error.
+            static const char* const kFiveMinOnly[] = {
+                "opening_range_breakout_30", "vwap_reversion",
+                "ema_cross_9_21_5min", "opening_range_breakout_15",
+                "gao_intraday_momentum", "vwap_trend",
+                "tod_first_hour_momentum", "tod_last_half_hour_long"};
+            const auto is_five_min_only = [](const std::string& n) {
+                for (const char* s : kFiveMinOnly)
+                    if (n == s) return true;
+                return false;
+            };
+            if (!gate_name.empty() && is_five_min_only(gate_name)) {
+                std::fprintf(stderr, "error: --gate %s is a 5-minute strategy; "
+                                     "not available with --freq 60min\n",
+                             gate_name.c_str());
+                return 1;
+            }
+            if (!only_csv.empty()) {
+                for (const Strategy& s : selected) {
+                    if (is_five_min_only(s.name)) {
+                        std::fprintf(stderr, "error: %s is a 5-minute strategy; "
+                                             "not available with --freq 60min\n",
+                                     s.name);
+                        return 1;
+                    }
+                }
+            } else {
+                std::vector<Strategy> kept;
+                for (const Strategy& s : selected)
+                    if (!is_five_min_only(s.name)) kept.push_back(s);
+                if (kept.size() != selected.size()) {
+                    std::printf("freq 60min: excluded %zu five-minute-only "
+                                "strategies (opening_range_breakout_30, "
+                                "vwap_reversion, ema_cross_9_21_5min, "
+                                "opening_range_breakout_15, "
+                                "gao_intraday_momentum, vwap_trend, "
+                                "tod_first_hour_momentum, "
+                                "tod_last_half_hour_long)\n",
+                                selected.size() - kept.size());
+                    selected = std::move(kept);
+                }
+            }
+        }
         std::printf("strategies: %zu of %zu selected%s\n", selected.size(),
                     STRATEGIES.size(),
                     production ? " (production: good set only)"
@@ -471,12 +818,73 @@ int main(int argc, char** argv) {
         }
         std::vector<Frame> frames;
         try {
-            frames = load_frames_from_clickhouse(ch_universe, ch_host, production,
-                                                 !no_data_quality);
+            if (freq_intraday) {
+                frames = load_frames_intraday(intraday_tickers, ch_host, 5000,
+                                              freq_60min ? 60 : 5);
+            } else {
+                frames = load_frames_from_clickhouse(ch_universe, ch_host, production,
+                                                     !no_data_quality);
+            }
             std::printf("loaded %zu ticker frame(s) from ClickHouse\n\n", frames.size());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "ClickHouse error: %s\n", e.what());
             return 1;
+        }
+
+        // Market-regime table for the pierpont_* strategies (check 5:
+        // QQQ above its 50-day SMA). QQQ is in no stock universe, so
+        // its closes are loaded separately and the per-date table in
+        // strategies/cross_section.h is filled here, before the pool
+        // starts; the strategies only read it. Daily runs only — the
+        // table is keyed by calendar date and intraday timestamps
+        // would never match, so an intraday pierpont run gets no
+        // market-checked signals (pierpont_tight_nomkt still runs).
+        // A failed load leaves the table empty, which blocks every
+        // market-checked entry rather than silently dropping check 5.
+        {
+            bool want_market = false;
+            const auto want = [&want_market](const Strategy& s) {
+                if (std::string(s.name).rfind("pierpont_", 0) == 0)
+                    want_market = true;
+            };
+            for (const Strategy& s : run_set) want(s);
+            if (gate) want(*gate);
+            if (want_market && !freq_intraday) {
+                try {
+                    const auto closes =
+                        load_close_prices({"QQQ"}, false, ch_host);
+                    std::vector<std::pair<std::string, double>> series;
+                    for (const auto& [date, by_ticker] : closes) {
+                        const auto it = by_ticker.find("QQQ");
+                        if (it != by_ticker.end() &&
+                            std::isfinite(it->second) && it->second > 0.0)
+                            series.emplace_back(date, it->second);
+                    }
+                    auto& table = xsec::market_ok_table();
+                    table.clear();
+                    double sum = 0.0;
+                    for (std::size_t i = 0; i < series.size(); ++i) {
+                        sum += series[i].second;
+                        if (i >= 50) sum -= series[i - 50].second;
+                        if (i >= 49)
+                            table[series[i].first] =
+                                series[i].second > sum / 50.0;
+                    }
+                    std::printf(
+                        "market filter: QQQ close vs 50-day SMA for %zu "
+                        "date(s)%s\n",
+                        table.size(),
+                        series.empty()
+                            ? " — no QQQ closes loaded, pierpont market "
+                              "check will block all entries"
+                            : "");
+                } catch (const std::exception& e) {
+                    std::printf(
+                        "market filter: QQQ load failed (%s) — pierpont "
+                        "market check will block all entries\n",
+                        e.what());
+                }
+            }
         }
 
         // Backtest every frame in parallel; reporting, summary and scoring
@@ -490,7 +898,14 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("backtested %zu ticker(s) x %zu strategy(ies) on %u thread(s) in %.2f s\n\n",
                     frames.size(), selected.size(), workers, secs);
-        for (std::size_t i = 0; i < frames.size(); ++i) print_results(frames[i], all_results[i], verbose);
+        // Per-ticker/per-strategy metrics tables only with --verbose:
+        // on a universe run they are frames x strategies tables
+        // (millions of lines at 600+ strategies), which buries the
+        // summary and can wedge the terminal. The summary table and
+        // testing CSV carry the aggregated results either way.
+        if (verbose)
+            for (std::size_t i = 0; i < frames.size(); ++i)
+                print_results(frames[i], all_results[i], verbose);
 
         // Decision files for the portfolio backtest: --decisions-dir
         // names the folder; --write-decisions uses the default
@@ -521,7 +936,7 @@ int main(int argc, char** argv) {
                     summarize_performance(frames, all_results, min_tstat,
                                           /*keep_all=*/!only_csv.empty());
                 write_testing_csv(out_path, summary);
-                print_testing_summary(summary, min_tstat);
+                print_testing_summary(summary, min_tstat, top_rows);
                 // The run's "best" set (top verdict-good base strategies
                 // by t-stat) as a one-name-per-line file next to the
                 // testing CSV, ready for a production run restricted to

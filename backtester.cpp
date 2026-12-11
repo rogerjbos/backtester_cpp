@@ -6,6 +6,8 @@
 
 #include "backtester.h"
 
+#include "strategies/cross_section.h"
+
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -28,6 +30,9 @@
 #include <utility>
 
 const double NAN_D = std::numeric_limits<double>::quiet_NaN();
+
+// Intraday v1 engine settings (see backtester.h). Defaults = daily engine.
+EngineConfig ENGINE;
 
 // ---------------------------------------------------------------------------
 //  compute_metrics — over a per-bar result array. A trade's result (in
@@ -205,12 +210,12 @@ Metrics compute_metrics(const std::vector<double>& total_result, int buys, int s
         double sq = 0.0;
         for (double x : total_result) sq += (x - mean) * (x - mean);
         const double std_dev = std::sqrt(sq / (n - 1.0));
-        m.sharpe_ratio = std_dev > 0.0 ? (mean / std_dev) * std::sqrt(252.0) : 0.0;
+        m.sharpe_ratio = std_dev > 0.0 ? (mean / std_dev) * std::sqrt(ENGINE.bars_per_year) : 0.0;
 
         double down_sq = 0.0;
         for (double x : total_result) if (x < 0.0) down_sq += x * x;
         const double downside = std::sqrt(down_sq / n);
-        m.sortino_ratio = downside > 0.0 ? (mean / downside) * std::sqrt(252.0) : 0.0;
+        m.sortino_ratio = downside > 0.0 ? (mean / downside) * std::sqrt(ENGINE.bars_per_year) : 0.0;
     }
 
     // Drawdown of the cumulative P&L curve: run the results forward as
@@ -223,7 +228,7 @@ Metrics compute_metrics(const std::vector<double>& total_result, int buys, int s
     }
     const double net_profit = sum_profits - sum_losses;
     m.max_drawdown = max_dd;
-    m.calmar_ratio = max_dd > 0.0 ? (mean * 252.0) / max_dd : 0.0;
+    m.calmar_ratio = max_dd > 0.0 ? (mean * ENGINE.bars_per_year) / max_dd : 0.0;
     // Win/loss by COUNT, as the name says: winning trades / losing
     // trades. (Rust computed avg_gain / avg_loss here — a second copy
     // of realized_risk_reward above.) No losing trades takes the same
@@ -292,6 +297,23 @@ Performance backtest_performance(const Frame& df, const BuySell& side) {
     auto open_at = [&open](std::size_t i) { return std::isnan(open[i]) ? 0.0 : open[i]; };
     std::vector<double> long_result_se(len, 0.0), short_result_se(len, 0.0);
 
+    // Intraday v1 helpers (both inert unless the flags are passed):
+    //  - day_key(i): the calendar-day part of the bar's timestamp, so
+    //    "YYYY-MM-DD HH:MM:SS" (5min frames) and "YYYY-MM-DD" (daily
+    //    frames) both group by day.
+    //  - slip(entry, exit): per-side slippage in price points.
+    auto day_key = [&df](std::size_t i) { return df.date[i].substr(0, 10); };
+    auto is_last_bar_of_day = [&](std::size_t i) {
+        return i + 1 >= len || day_key(i + 1) != day_key(i);
+    };
+    auto close_at = [&df, &open_at](std::size_t i) {
+        return std::isnan(df.close[i]) ? open_at(i) : df.close[i];
+    };
+    const double slip_rate = ENGINE.slippage_bp / 10000.0;
+    auto slip = [&](double entry, double exit_px) {
+        return slip_rate * (entry + exit_px);
+    };
+
     // Approach 2 (_se): only an opposing signal closes; a subsequent buy
     // while already long is ignored.
     bool in_long = false;
@@ -301,7 +323,12 @@ Performance backtest_performance(const Frame& df, const BuySell& side) {
             in_long = true;
             long_entry = open_at(i);
         } else if (in_long && side.sell[i] == -1) {
-            long_result_se[i] = open_at(i) - long_entry;
+            long_result_se[i] = open_at(i) - long_entry - slip(long_entry, open_at(i));
+            in_long = false;
+        }
+        // --eod-flat: force-close at the last bar's close (see header).
+        if (ENGINE.eod_flat && in_long && is_last_bar_of_day(i)) {
+            long_result_se[i] += close_at(i) - long_entry - slip(long_entry, close_at(i));
             in_long = false;
         }
     }
@@ -312,7 +339,11 @@ Performance backtest_performance(const Frame& df, const BuySell& side) {
             in_short = true;
             short_entry = open_at(i);
         } else if (in_short && side.buy[i] == 1) {
-            short_result_se[i] = short_entry - open_at(i);
+            short_result_se[i] = short_entry - open_at(i) - slip(short_entry, open_at(i));
+            in_short = false;
+        }
+        if (ENGINE.eod_flat && in_short && is_last_bar_of_day(i)) {
+            short_result_se[i] += short_entry - close_at(i) - slip(short_entry, close_at(i));
             in_short = false;
         }
     }
@@ -387,6 +418,102 @@ std::vector<FrameResults> run_all_frames(const std::vector<Frame>& frames,
                                          unsigned threads, const Strategy* gate) {
     std::vector<FrameResults> results(frames.size());
     if (frames.empty()) return results;
+
+    // Cross-sectional pre-pass: when liq_mom is among the selected
+    // strategies or is the gate, build its ADV60 percentile cutoffs
+    // from the loaded frames before the pool starts (see
+    // strategies/cross_section.h). The quantiles in play are the
+    // liq_mom registry params actually selected.
+    {
+        std::vector<double> quantiles;
+        auto want = [&quantiles](const Strategy& s) {
+            if (std::string(s.name) == "liq_mom" &&
+                std::find(quantiles.begin(), quantiles.end(), s.param) ==
+                    quantiles.end())
+                quantiles.push_back(s.param);
+        };
+        for (const Strategy& s : strategies) want(s);
+        if (gate) want(*gate);
+        if (!quantiles.empty()) {
+            // date -> every loaded ticker's ADV60 that day
+            std::map<std::string, std::vector<double>> by_date;
+            for (const Frame& f : frames) {
+                double sum = 0.0;
+                std::size_t bad = 0;
+                for (std::size_t i = 0; i < f.size(); ++i) {
+                    const double dv = f.close[i] * f.volume[i];
+                    if (std::isfinite(dv)) sum += dv; else ++bad;
+                    if (i >= 60) {
+                        const double old = f.close[i - 60] * f.volume[i - 60];
+                        if (std::isfinite(old)) sum -= old; else --bad;
+                    }
+                    if (i >= 59 && bad == 0)
+                        by_date[f.date[i]].push_back(sum / 60.0);
+                }
+            }
+            auto& table = xsec::adv_cutoff_table();
+            table.clear();
+            for (const double q : quantiles) {
+                auto& cutoffs = table[q];
+                for (auto& entry : by_date) {
+                    std::vector<double>& values = entry.second;
+                    std::sort(values.begin(), values.end());
+                    std::size_t k =
+                        static_cast<std::size_t>(q * values.size());
+                    if (k >= values.size()) k = values.size() - 1;
+                    cutoffs[entry.first] = values[k];
+                }
+            }
+        }
+    }
+
+    // Cross-sectional pre-pass for the VCP strategies: when any
+    // vcp_* strategy is among the selected strategies or is the
+    // gate, build the per-date 70th-percentile cutoff of the
+    // IBD-style RS score from the loaded frames (see
+    // strategies/cross_section.h). The percentile is fixed at
+    // 0.70 — Minervini's Trend Template bar is RS >= 70. Inert
+    // (and the table stays empty) when no vcp_* strategy runs.
+    {
+        bool want_rs = false;
+        auto want = [&want_rs](const Strategy& s) {
+            if (std::string(s.name).rfind("vcp_", 0) == 0) want_rs = true;
+        };
+        for (const Strategy& s : strategies) want(s);
+        if (gate) want(*gate);
+        if (want_rs) {
+            // date -> every loaded ticker's RS score that day
+            std::map<std::string, std::vector<double>> by_date;
+            for (const Frame& f : frames) {
+                for (std::size_t i = 252; i < f.size(); ++i) {
+                    const double c = f.close[i];
+                    const double c63 = f.close[i - 63];
+                    const double c126 = f.close[i - 126];
+                    const double c189 = f.close[i - 189];
+                    const double c252 = f.close[i - 252];
+                    if (!std::isfinite(c) || !std::isfinite(c63) ||
+                        !std::isfinite(c126) || !std::isfinite(c189) ||
+                        !std::isfinite(c252))
+                        continue;
+                    if (c63 <= 0.0 || c126 <= 0.0 || c189 <= 0.0 ||
+                        c252 <= 0.0)
+                        continue;
+                    by_date[f.date[i]].push_back(
+                        xsec::rs_score(c, c63, c126, c189, c252));
+                }
+            }
+            auto& table = xsec::rs_cutoff_table();
+            table.clear();
+            for (auto& entry : by_date) {
+                std::vector<double>& values = entry.second;
+                std::sort(values.begin(), values.end());
+                std::size_t k =
+                    static_cast<std::size_t>(0.70 * values.size());
+                if (k >= values.size()) k = values.size() - 1;
+                table[entry.first] = values[k];
+            }
+        }
+    }
     if (threads == 0) threads = std::thread::hardware_concurrency();
     if (threads == 0) threads = 1;
     threads = std::min<unsigned>(threads, static_cast<unsigned>(frames.size()));
@@ -894,7 +1021,8 @@ void write_testing_csv(const std::string& path, const std::vector<TestingRow>& r
 // addition metrics and breadth are visible: the testing CSV keeps the
 // exact Rust format and has no columns for them. Same minimal style
 // as print_metrics_table — separator under the header only.
-void print_testing_summary(const std::vector<TestingRow>& rows, double min_tstat) {
+void print_testing_summary(const std::vector<TestingRow>& rows, double min_tstat,
+                           std::size_t max_rows) {
     if (rows.empty()) return;
     // The verdict column (summary_good, shared with the sort in
     // summarize_performance): both conditions, so a large but
@@ -905,10 +1033,9 @@ void print_testing_summary(const std::vector<TestingRow>& rows, double min_tstat
         if (!r.tier.empty()) return r.tier;
         return std::string(summary_good(r, min_tstat) ? "good" : "bad");
     };
-    tabulate::Table t;
-    t.add_row({"strategy", "universe", "N", "trades", "expectancy", "median",
-               "t-stat", "streak", "breadth", "PF", "verdict"});
-    std::size_t best = 0, good = 0, good_lo = 0, total_lo = 0;
+    // Count verdicts over every row first: the print cap below must
+    // never hide a best/good row, and the footer counts stay exact.
+    std::size_t best = 0, good = 0, good_lo = 0, total_lo = 0, good_rows = 0;
     for (const TestingRow& r : rows) {
         const bool is_lo = r.strategy.size() >= 3 &&
                            r.strategy.compare(r.strategy.size() - 3, 3, "_lo") == 0;
@@ -917,12 +1044,25 @@ void print_testing_summary(const std::vector<TestingRow>& rows, double min_tstat
         if (v == "best") {
             ++best;
             ++good;
+            ++good_rows;
         } else if (v == "good") {
+            ++good_rows;
             if (is_lo)
                 ++good_lo;
             else
                 ++good;
         }
+    }
+    // Rows arrive sorted best -> good -> bad, so a prefix cut only
+    // ever omits bad rows. max_rows == 0 prints everything.
+    const std::size_t limit =
+        max_rows == 0 ? rows.size() : std::max(max_rows, good_rows);
+    const std::size_t shown = std::min(limit, rows.size());
+    tabulate::Table t;
+    t.add_row({"strategy", "universe", "N", "trades", "expectancy", "median",
+               "t-stat", "streak", "breadth", "PF", "verdict"});
+    for (std::size_t i = 0; i < shown; ++i) {
+        const TestingRow& r = rows[i];
         t.add_row({r.strategy, r.universe, std::to_string(r.n), num(r.trades, "%.1f"),
                    num(r.expectancy), num(r.median_trade),
                    num(r.expectancy_tstat, "%.2f"), num(r.max_consecutive_losses, "%.1f"),
@@ -937,6 +1077,10 @@ void print_testing_summary(const std::vector<TestingRow>& rows, double min_tstat
     for (std::size_t c = 2; c < 10; ++c)
         t.column(c).format().font_align(tabulate::FontAlign::right);
     std::cout << t << "\n";
+    if (shown < rows.size())
+        std::printf("showing %zu of %zu rows (%zu bad rows omitted; full table "
+                    "in the testing CSV; --top 0 prints all)\n",
+                    shown, rows.size(), rows.size() - shown);
     std::printf("verdict: %zu best, %zu of %zu strategies good, %zu of %zu _lo rows good "
                 "(expectancy > 0 and t-stat >= %.2f; best = top %zu good base "
                 "strategies by t-stat)\n",

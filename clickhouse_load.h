@@ -35,6 +35,33 @@ std::vector<Frame> load_frames_from_clickhouse(const std::string& univ,
                                                bool production,
                                                bool data_quality);
 
+// Intraday v1 (2026-12-07): load 5-minute bars for an explicit ticker
+// list from equity.usd_5min (Tiingo IEX, regular session, raw unadjusted
+// prices; ts stored as America/New_York wall time). Frame.date carries
+// "YYYY-MM-DD HH:MM:SS" (NY). Tickers with fewer than min_bars bars are
+// dropped with a printed notice. Data quality: data_quality_reason with
+// apply_scale=false — structural and spike checks only; the scale/range
+// checks and the factor-flip rebase are daily split-adjustment concepts
+// and do not apply to raw intraday prices. Throws on connection errors;
+// exits if PG is unset.
+// bar_minutes = 60 (2026-12-07, --freq 60min) resamples the same table
+// to clock-hour bars inside the query (GROUP BY symbol,
+// toStartOfHour(ts); argMin open / max high / min low / argMax close /
+// sum volume) and labels frames INTRADAY60; bar_minutes = 5 keeps the
+// raw bars and the INTRADAY5 label.
+std::vector<Frame> load_frames_intraday(const std::vector<std::string>& tickers,
+                                        const std::string& host_which,
+                                        std::size_t min_bars,
+                                        int bar_minutes = 5);
+
+// Every symbol present in equity.usd_5min, sorted — the resolution of
+// `--tickers ALL` in --freq 5min mode (main.cpp expands the token before
+// loading; daily mode has no equivalent and rejects ALL). Same
+// connection pattern as the loaders: host via ch_host_for, user roger,
+// password from the PG environment variable. Returns an empty vector
+// when the table holds no symbols (main treats that as an error).
+std::vector<std::string> intraday_all_tickers(const std::string& host_which);
+
 // Insert score rows into the `strategy` table on BOTH servers (Ace and
 // Mini), in batches of 1000 — the port of the Rust insert_score_dataframe.
 // main.cpp calls this only on production runs (--production), mirroring

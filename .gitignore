@@ -26,7 +26,7 @@ portfolio_combo_results.csv
 demo_prices.csv
 run_*.sh
 notes.md
-etf_sane_combos.txt
+*.txt
 
 # Logs and nohup output
 *.log

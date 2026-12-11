@@ -306,6 +306,148 @@ std::vector<Frame> load_frames_from_clickhouse(const std::string& univ,
     return frames;
 }
 
+// ---------------------------------------------------------------------------
+//  load_frames_intraday — intraday v1 (2026-12-07). One query over
+//  equity.usd_5min for the explicit ticker list; frames built in the
+//  same streaming style as load_frames_from_clickhouse. The table's ts
+//  column is DateTime64(3, 'America/New_York'), so formatDateTime
+//  renders NY wall time directly. bar_minutes = 60 resamples to
+//  clock-hour bars in the query (see the query construction below).
+// ---------------------------------------------------------------------------
+std::vector<Frame> load_frames_intraday(const std::vector<std::string>& tickers,
+                                        const std::string& host_which,
+                                        std::size_t min_bars,
+                                        int bar_minutes) {
+    const char* password = std::getenv("PG");
+    if (!password) {
+        std::fprintf(stderr, "PG environment variable is not set (the Rust code requires it too)\n");
+        std::exit(1);
+    }
+    const std::string host = ch_host_for(host_which);
+
+    clickhouse::ClientOptions opts;
+    opts.SetHost(host)
+        .SetPort(9000)
+        .SetUser("roger")
+        .SetPassword(password)
+        .SetDefaultDatabase("equity");
+    clickhouse::Client client(opts);
+
+    client.Select("SELECT version()", [](const clickhouse::Block& block) {
+        if (block.GetColumnCount() > 0 && block.GetRowCount() > 0) {
+            std::printf("connected to ClickHouse, server version: %s\n",
+                        column_string(block[0], 0, "version()").c_str());
+        }
+    });
+
+    std::string ticker_list;
+    for (std::size_t t = 0; t < tickers.size(); ++t) {
+        if (t) ticker_list += ",";
+        ticker_list += "'" + tickers[t] + "'";
+    }
+    // bar_minutes = 60 resamples to clock-hour bars in the query itself
+    // (no second table to maintain): the 09:00 bucket holds the
+    // 09:30-10:00 half hour, then the 10..15 buckets run to the 16:00
+    // close — 7 bars per session. ts keeps its America/New_York
+    // timezone through toStartOfHour, so formatDateTime still renders
+    // NY wall time.
+    const std::string query =
+        bar_minutes == 60
+            ? "SELECT formatDateTime(toStartOfHour(ts), '%Y-%m-%d %H:%i:%S') AS Dt,"
+              " toString(symbol) AS Ticker, 'INTRADAY60' AS Universe,"
+              " toFloat64(argMin(open, ts)) AS Open, toFloat64(max(high)) AS High,"
+              " toFloat64(min(low)) AS Low, toFloat64(argMax(close, ts)) AS Close,"
+              " toFloat64(sum(volume)) AS Volume"
+              " FROM equity.usd_5min"
+              " WHERE symbol IN (" + ticker_list + ")"
+              " GROUP BY symbol, toStartOfHour(ts)"
+              " ORDER BY symbol, toStartOfHour(ts)"
+            : "SELECT formatDateTime(ts, '%Y-%m-%d %H:%i:%S') AS Dt,"
+              " toString(symbol) AS Ticker, 'INTRADAY5' AS Universe,"
+              " toFloat64(open) AS Open, toFloat64(high) AS High,"
+              " toFloat64(low) AS Low, toFloat64(close) AS Close,"
+              " toFloat64(volume) AS Volume"
+              " FROM equity.usd_5min"
+              " WHERE symbol IN (" + ticker_list + ")"
+              " ORDER BY symbol, ts";
+
+    std::vector<Frame> frames;
+    client.Select(query, [&frames](const clickhouse::Block& block) {
+        if (block.GetColumnCount() == 0 || block.GetRowCount() == 0) return;
+        for (std::size_t r = 0; r < block.GetRowCount(); ++r) {
+            const std::string ticker = column_string(block[1], r, "Ticker");
+            if (frames.empty() || frames.back().ticker != ticker) {
+                Frame f;
+                f.ticker = ticker;
+                f.universe = column_string(block[2], r, "Universe");
+                frames.push_back(std::move(f));
+            }
+            Frame& f = frames.back();
+            f.date.push_back(column_string(block[0], r, "Dt"));
+            f.open.push_back(column_float(block[3], r, "Open"));
+            f.high.push_back(column_float(block[4], r, "High"));
+            f.low.push_back(column_float(block[5], r, "Low"));
+            f.close.push_back(column_float(block[6], r, "Close"));
+            f.volume.push_back(column_float(block[7], r, "Volume"));
+        }
+    });
+
+    // Min-bars filter + structural/spike quality screen (apply_scale =
+    // false: no scale/range checks on raw intraday prices, and no
+    // factor-flip rebase anywhere on this path).
+    std::vector<Frame> kept;
+    for (auto& f : frames) {
+        if (f.size() < min_bars) {
+            std::printf("intraday: dropped %s — only %zu bars (< %zu)\n",
+                        f.ticker.c_str(), f.size(), min_bars);
+            continue;
+        }
+        const std::string reason = data_quality_reason(f, false);
+        if (!reason.empty()) {
+            std::printf("intraday: dropped %s — data quality (%s)\n",
+                        f.ticker.c_str(), reason.c_str());
+            continue;
+        }
+        std::printf("intraday: %s — %zu bars, %s .. %s\n", f.ticker.c_str(),
+                    f.size(), f.date.front().c_str(), f.date.back().c_str());
+        kept.push_back(std::move(f));
+    }
+    return kept;
+}
+
+// ---------------------------------------------------------------------------
+//  intraday_all_tickers — resolve `--tickers ALL` (--freq 5min only) to
+//  every symbol in equity.usd_5min. Same connection pattern as
+//  load_frames_intraday: PG env password, ch_host_for host mapping,
+//  native protocol on port 9000, database equity.
+// ---------------------------------------------------------------------------
+std::vector<std::string> intraday_all_tickers(const std::string& host_which) {
+    const char* password = std::getenv("PG");
+    if (!password) {
+        std::fprintf(stderr, "PG environment variable is not set (the Rust code requires it too)\n");
+        std::exit(1);
+    }
+    const std::string host = ch_host_for(host_which);
+
+    clickhouse::ClientOptions opts;
+    opts.SetHost(host)
+        .SetPort(9000)
+        .SetUser("roger")
+        .SetPassword(password)
+        .SetDefaultDatabase("equity");
+    clickhouse::Client client(opts);
+
+    std::vector<std::string> symbols;
+    client.Select("SELECT DISTINCT toString(symbol) AS Symbol"
+                  " FROM equity.usd_5min ORDER BY symbol",
+                  [&symbols](const clickhouse::Block& block) {
+                      if (block.GetColumnCount() == 0) return;
+                      for (std::size_t r = 0; r < block.GetRowCount(); ++r)
+                          symbols.push_back(column_string(block[0], r, "Symbol"));
+                  });
+    return symbols;
+}
+
 namespace {
 
 // --- New York midnight -> epoch milliseconds -------------------------------
